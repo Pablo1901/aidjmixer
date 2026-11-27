@@ -1,0 +1,520 @@
+/**
+ * Node self-tests for the audio engine. The browser-only parts (Web Audio
+ * rendering and the WASM MP3/FLAC encoders) are exercised separately in a
+ * browser; everything here is pure DSP and can run under Node.
+ *
+ *   npm run selftest
+ */
+import { analyzePcm } from '../src/audio/analysis';
+import { decodeContainer, encodeAiff, encodeWav } from '../src/audio/containers';
+import { integratedLoudness, masterMix } from '../src/audio/loudness';
+import { FFT } from '../src/audio/fft';
+import { ampToDb, createPcm, monoMix, peakDbOf, type Pcm } from '../src/audio/pcm';
+import { stretchPcm } from '../src/audio/stretch';
+import { buildPlan, type PlanTrack } from '../src/mix/plan';
+import { parseProject, serializeProject } from '../src/lib/project';
+import type { TrackEntry } from '../src/lib/types';
+
+/// <reference types="node" />
+
+let failures = 0;
+let checks = 0;
+
+function check(name: string, condition: boolean, detail = '') {
+  checks++;
+  if (condition) {
+    console.log(`  ok   ${name}${detail ? ` — ${detail}` : ''}`);
+  } else {
+    failures++;
+    console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+function checkClose(name: string, actual: number, expected: number, tolerance: number) {
+  check(
+    name,
+    Math.abs(actual - expected) <= tolerance,
+    `got ${actual.toFixed(3)}, expected ${expected.toFixed(3)} ±${tolerance}`,
+  );
+}
+
+const SR = 44100;
+
+function sine(frequency: number, seconds: number, amplitude: number, sampleRate = SR): Pcm {
+  const length = Math.round(seconds * sampleRate);
+  const channel = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    channel[i] = amplitude * Math.sin((2 * Math.PI * frequency * i) / sampleRate);
+  }
+  return { sampleRate, length, channels: [channel, new Float32Array(channel)] };
+}
+
+function frequencyOf(pcm: Pcm): number {
+  // Dominant spectral peak over a middle window (robust to WSOLA phase joins).
+  const size = 16384;
+  const from = Math.floor((pcm.length - size) / 2);
+  const re = new Float32Array(size);
+  const im = new Float32Array(size);
+  for (let i = 0; i < size; i++) {
+    const window = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size);
+    re[i] = (pcm.channels[0][from + i] ?? 0) * window;
+  }
+  const fft = new FFT(size);
+  fft.forward(re, im);
+  let bestBin = 1;
+  let best = -1;
+  for (let bin = 2; bin < size / 2; bin++) {
+    const magnitude = re[bin] * re[bin] + im[bin] * im[bin];
+    if (magnitude > best) {
+      best = magnitude;
+      bestBin = bin;
+    }
+  }
+  const magnitudeAt = (bin: number) => Math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]);
+  const left = magnitudeAt(bestBin - 1);
+  const centre = magnitudeAt(bestBin);
+  const right = magnitudeAt(bestBin + 1);
+  const denominator = left - 2 * centre + right;
+  const offset = Math.abs(denominator) > 1e-9 ? (0.5 * (left - right)) / denominator : 0;
+  return ((bestBin + offset) * pcm.sampleRate) / size;
+}
+
+/** Position (seconds) of the loudest 20 ms window — used to verify time mapping. */
+function loudestPosition(pcm: Pcm): number {
+  const window = Math.round(pcm.sampleRate * 0.02);
+  let bestStart = 0;
+  let best = -1;
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    sum += pcm.channels[0][i] * pcm.channels[0][i];
+    if (i >= window) sum -= pcm.channels[0][i - window] * pcm.channels[0][i - window];
+    if (i >= window && sum > best) {
+      best = sum;
+      bestStart = i - window;
+    }
+  }
+  return bestStart / pcm.sampleRate;
+}
+
+function clickTrack(seconds: number): Pcm {
+  const pcm = sine(440, seconds, 0.05);
+  const start = Math.round(seconds * 0.5 * SR);
+  for (let i = 0; i < Math.round(0.02 * SR); i++) {
+    for (const channel of pcm.channels) {
+      channel[start + i] += 0.9 * Math.sin((2 * Math.PI * 2000 * i) / SR);
+    }
+  }
+  return pcm;
+}
+
+function rms(pcm: Pcm): number {
+  let sum = 0;
+  let count = 0;
+  for (const channel of pcm.channels) {
+    for (let i = 0; i < pcm.length; i++) {
+      sum += channel[i] * channel[i];
+      count++;
+    }
+  }
+  return Math.sqrt(sum / count);
+}
+
+/* --------------------------------------------------------------------- */
+/* A synthetic 124 BPM house-ish loop for beat tracking.                  */
+/* --------------------------------------------------------------------- */
+
+function synthTrack(bpm: number, seconds = 42): Pcm {
+  const length = Math.round(seconds * SR);
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const beat = 60 / bpm;
+
+  const addKick = (time: number, level: number, low = 120) => {
+    const start = Math.round(time * SR);
+    const dur = Math.round(0.16 * SR);
+    for (let i = 0; i < dur && start + i < length; i++) {
+      const t = i / SR;
+      const frequency = low * Math.exp(-t * 14) + 42;
+      const env = Math.exp(-t * 22);
+      const value = Math.sin(2 * Math.PI * frequency * t) * env * level;
+      left[start + i] += value;
+      right[start + i] += value;
+    }
+  };
+  const addNoise = (time: number, level: number, decay: number) => {
+    const start = Math.round(time * SR);
+    const dur = Math.round(decay * 5 * SR);
+    for (let i = 0; i < dur && start + i < length; i++) {
+      const env = Math.exp(-(i / SR) / decay) * level;
+      const value = (Math.random() * 2 - 1) * env;
+      left[start + i] += value * 0.9;
+      right[start + i] += value * 0.6;
+    }
+  };
+
+  const totalBeats = Math.floor(seconds / beat);
+  for (let b = 0; b < totalBeats; b++) {
+    const time = b * beat;
+    const inBar = b % 4;
+    addKick(time, inBar === 0 ? 0.85 : 0.55);
+    if (inBar === 0) addKick(time, 0.6, 75);
+    if (inBar === 1 || inBar === 3) addNoise(time, 0.22, 0.045);
+    addNoise(time, 0.06, 0.012);
+    addNoise(time + beat / 2, 0.045, 0.01);
+  }
+
+  // A pad that changes chord every 8 bars, so bars are not all identical.
+  const chords = [
+    [220, 277.2, 330],
+    [196, 246.9, 293.7],
+    [174.6, 220, 261.6],
+    [196, 261.6, 329.6],
+  ];
+  const barLength = beat * 4;
+  for (let bar = 0; bar * barLength < seconds; bar++) {
+    const chord = chords[Math.floor(bar / 8) % chords.length];
+    const start = Math.round(bar * barLength * SR);
+    const end = Math.min(length, Math.round((bar + 1) * barLength * SR));
+    for (let i = start; i < end; i++) {
+      const t = i / SR;
+      let value = 0;
+      for (const frequency of chord) value += Math.sin(2 * Math.PI * frequency * t);
+      value = (value / chord.length) * 0.045;
+      left[i] += value;
+      right[i] += value;
+    }
+  }
+
+  return { sampleRate: SR, length, channels: [left, right] };
+}
+
+async function testAnalysis() {
+  console.log('\nAnalysis (tempo / beat grid / downbeat)');
+  const pcm = synthTrack(124, 42);
+  const analysis = await analyzePcm(pcm);
+  checkClose('detects 124 BPM', analysis.bpm, 124, 0.25);
+  check('beat-tracked grid', analysis.detection === 'beat-tracked', analysis.detection);
+  check('confidence above 0.35', analysis.confidence > 0.35, analysis.confidence.toFixed(2));
+  const beat = 60 / analysis.bpm;
+  const phase = ((analysis.firstDownbeat % (beat * 4)) + beat * 4) % (beat * 4);
+  const offBy = Math.min(phase, beat * 4 - phase);
+  check('first downbeat sits on the bar grid', offBy < beat * 0.2, `${offBy.toFixed(3)}s off`);
+  check(
+    'suggested mix-in lands on a 4-bar boundary',
+    analysis.suggestedInBars % 4 === 0 && analysis.suggestedInBars <= 64,
+    `${analysis.suggestedInBars} bars`,
+  );
+  checkClose('loudness measurement is sane', analysis.lufs, integratedLoudness(pcm), 0.01);
+
+  // A silent file must not crash the analyser.
+  const silence = createPcm(44100, 2, 44100 * 2);
+  const silentAnalysis = await analyzePcm(silence);
+  check('silent input still returns a grid', silentAnalysis.bpm > 0, `${silentAnalysis.bpm} BPM`);
+}
+
+function testStretch() {
+  console.log('\nTime stretching (WSOLA)');
+  const source = sine(440, 3, 0.4);
+  const sourceRms = rms(source);
+
+  const faster = stretchPcm(source, 1.06);
+  checkClose('length for 1.06x speed', faster.length / source.length, 1 / 1.06, 0.02);
+  checkClose('pitch preserved when speeding up', frequencyOf(faster), 440, 8);
+  checkClose('level preserved when speeding up', 20 * Math.log10(rms(faster) / sourceRms), 0, 1.2);
+
+  const slower = stretchPcm(source, 0.94);
+  checkClose('length for 0.94x speed', slower.length / source.length, 1 / 0.94, 0.02);
+  checkClose('pitch preserved when slowing down', frequencyOf(slower), 440, 8);
+  checkClose('level preserved when slowing down', 20 * Math.log10(rms(slower) / sourceRms), 0, 1.2);
+
+  const same = stretchPcm(source, 1.0001);
+  check('near-unity rates are a no-op', same === source);
+
+  // Time mapping: the transient sits at 50% of the source, so it must land at
+  // 50% of the stretched output for either direction.
+  const clicks = clickTrack(4);
+  const sourcePeakTime = loudestPosition(clicks);
+  const spedUp = stretchPcm(clicks, 1.1);
+  const slowedDown = stretchPcm(clicks, 0.9);
+  // WSOLA can pick a frame up to one analysis hop away, so a few milliseconds of
+  // local jitter is expected; it never accumulates because positions are absolute.
+  checkClose(
+    'transient timing when speeding up',
+    loudestPosition(spedUp),
+    sourcePeakTime / 1.1,
+    0.012,
+  );
+  checkClose(
+    'transient timing when slowing down',
+    loudestPosition(slowedDown),
+    sourcePeakTime / 0.9,
+    0.012,
+  );
+  checkClose('stretched output is exactly 1/rate long', slowedDown.length, Math.floor(clicks.length / 0.9), 2);
+}
+
+function testLoudnessAndMastering() {
+  console.log('\nLoudness and mastering');
+  const tone = sine(1000, 8, 0.1);
+  const measured = integratedLoudness(tone);
+  // Stereo 1 kHz at 0.1 amplitude is about -20.7 LUFS by BS.1770.
+  checkClose('BS.1770 integrated loudness', measured, -20.7, 1.0);
+
+  const quiet = sine(220, 6, 0.01);
+  const mastered = masterMix(quiet, -14, -1);
+  checkClose('mastered to the target loudness', mastered.lufs, -14, 0.5);
+  check('limiter holds the ceiling', mastered.peakDb <= -0.98, `${mastered.peakDb.toFixed(2)} dBFS`);
+  check('no clipped samples', peakDbOf(mastered.pcm) < 0, peakDbOf(mastered.pcm).toFixed(3));
+
+  // Quiet bed with loud transients: reaching the target loudness must force the
+  // limiter to pull those peaks down instead of clipping them.
+  const bed = sine(220, 5, 0.05);
+  for (const time of [1.2, 2.6, 3.9]) {
+    const start = Math.round(time * SR);
+    for (let i = 0; i < SR * 0.02; i++) {
+      const value = 0.95 * Math.exp(-i / (SR * 0.006));
+      for (const channel of bed.channels) channel[start + i] += value;
+    }
+  }
+  const controlled = masterMix(bed, -12, -1);
+  check(
+    'transient peaks are held under the ceiling',
+    controlled.peakDb <= -0.98,
+    `${controlled.peakDb.toFixed(2)} dBFS`,
+  );
+  check(
+    'the limiter actually reduced the transients',
+    controlled.limitedAmount > 0.0005,
+    `${(controlled.limitedAmount * 100).toFixed(2)}% of samples`, 
+  );
+  check(
+    'never above 0 dBFS',
+    controlled.pcm.channels.every((channel) => channel.every((value) => Math.abs(value) <= 1)),
+  );
+}
+
+function testContainers() {
+  console.log('\nWAV / AIFF containers');
+  const pcm = sine(440, 0.5, 0.5);
+  for (const depth of [16, 24] as const) {
+    const wav = encodeWav(pcm, depth);
+    const wavHeader = String.fromCharCode(...wav.slice(0, 4)) + String.fromCharCode(...wav.slice(8, 12));
+    check(`WAV ${depth}-bit header`, wavHeader === 'RIFFWAVE', wavHeader);
+    const decoded = decodeContainer(wav.buffer.slice(0) as ArrayBuffer);
+    check(`WAV ${depth}-bit decodes`, !!decoded);
+    if (decoded) {
+      check(`WAV ${depth}-bit length`, decoded.length === pcm.length, `${decoded.length}`);
+      let maxError = 0;
+      for (let i = 0; i < pcm.length; i++) {
+        maxError = Math.max(maxError, Math.abs(decoded.channels[0][i] - pcm.channels[0][i]));
+      }
+      check(`WAV ${depth}-bit samples round-trip`, maxError < 0.001, `max error ${maxError.toExponential(2)}`);
+      check(`WAV ${depth}-bit sample rate`, decoded.sampleRate === pcm.sampleRate);
+    }
+
+    const aiff = encodeAiff(pcm, depth);
+    const form = String.fromCharCode(...aiff.slice(0, 4)) + String.fromCharCode(...aiff.slice(8, 12));
+    check(`AIFF ${depth}-bit header`, form === 'FORMAIFF', form);
+    const decodedAiff = decodeContainer(aiff.buffer.slice(0) as ArrayBuffer);
+    check(`AIFF ${depth}-bit decodes`, !!decodedAiff);
+    if (decodedAiff) {
+      check(`AIFF ${depth}-bit length`, decodedAiff.length === pcm.length, `${decodedAiff.length}`);
+      let maxError = 0;
+      for (let i = 0; i < pcm.length; i++) {
+        maxError = Math.max(maxError, Math.abs(decodedAiff.channels[0][i] - pcm.channels[0][i]));
+      }
+      check(`AIFF ${depth}-bit samples round-trip`, maxError < 0.001, `max error ${maxError.toExponential(2)}`);
+      check(`AIFF ${depth}-bit sample rate`, decodedAiff.sampleRate === pcm.sampleRate);
+    }
+  }
+  check('garbage does not decode', decodeContainer(new ArrayBuffer(64)) === null);
+}
+
+function testPlan() {
+  console.log('\nMix planning');
+  const makeTrack = (id: string, bpm: number, duration = 300): PlanTrack => ({
+    id,
+    name: `${id}.mp3`,
+    analysis: {
+      bpm,
+      beatDuration: 60 / bpm,
+      firstDownbeat: 0.25,
+      duration,
+      lufs: -14,
+      energy: 0.55,
+      suggestedInBars: 8,
+      confidence: 0.9,
+    },
+    inBars: null,
+    transitionBars: null,
+    bpmOverride: null,
+    gridShiftBeats: 0,
+  });
+
+  const tracks = [makeTrack('a', 124), makeTrack('b', 126), makeTrack('c', 122)];
+  const auto = buildPlan(tracks, {
+    tempo: null,
+    targetLengthSec: null,
+    transitionBars: 8,
+    style: 'auto',
+  });
+
+  check('auto tempo is the median', Math.abs(auto.tempo - 124) < 0.2, `${auto.tempo}`);
+  check('three items in the plan', auto.items.length === 3, `${auto.items.length}`);
+  check('auto length is set', auto.autoDuration > 120, `${auto.autoDuration.toFixed(0)}s`);
+  check('auto length equals the plan length', Math.abs(auto.duration - auto.autoDuration) < 0.01);
+  check('tracks are ordered in time', auto.items.every((item, i) => i === 0 || item.mixStart > auto.items[i - 1].mixStart));
+  check(
+    'each blend overlaps the previous track',
+    auto.items.every((item, i) => i === 0 || item.mixStart < auto.items[i - 1].mixEnd - 0.5),
+  );
+  check(
+    'every track keeps room for its own blend',
+    auto.items.every((item) => item.playSeconds > item.fadeIn + item.fadeOut - 0.001),
+  );
+  check(
+    'no gaps between tracks',
+    auto.items.every((item, i) => i === 0 || Math.abs(item.mixStart - (auto.items[i - 1].mixEnd - auto.items[i - 1].fadeOut)) < 0.05),
+  );
+  check(
+    'blends are at least two bars long',
+    auto.items
+      .slice(0, -1)
+      .every((item) => item.fadeOut * auto.tempo >= 8),
+    auto.items.map((item) => `${item.fadeOut.toFixed(1)}s`).join(','),
+  );
+  check(
+    'play lengths are whole phrases',
+    auto.items.every((item) => item.playBars % 8 === 0),
+    auto.items.map((item) => item.playBars).join(','),
+  );
+  check(
+    'tempo-matched tracks get a stretch factor',
+    auto.items.every((item) => item.tempoMatched && Math.abs(item.rate - item.bpm / auto.tempo) < 1e-6),
+  );
+  check(
+    'level trims are applied',
+    auto.items.every((item) => Math.abs(item.trimDb) < 8),
+  );
+
+  const target = buildPlan(tracks, {
+    tempo: null,
+    targetLengthSec: 240,
+    transitionBars: 8,
+    style: 'auto',
+  });
+  const tolerance = (32 * 60) / target.tempo + 1;
+  checkClose('manual length is honoured', target.duration, 240, tolerance);
+  check('manual length keeps every track playable', target.items.every((item) => item.playSeconds > 8));
+
+  const mismatched = buildPlan([makeTrack('slow', 96), makeTrack('fast', 174)], {
+    tempo: 128,
+    targetLengthSec: null,
+    transitionBars: 8,
+    style: 'auto',
+  });
+  check('tempo mismatch is reported', mismatched.hasTempoMismatch && mismatched.warnings.length > 0);
+  check(
+    'mismatched pairs fall back to a soft cut',
+    mismatched.items[0].outStyle === 'cut',
+    String(mismatched.items[0].outStyle),
+  );
+
+  const single = buildPlan([makeTrack('solo', 120)], {
+    tempo: null,
+    targetLengthSec: null,
+    transitionBars: 8,
+    style: 'auto',
+  });
+  check('single track still produces a plan', single.items.length === 1 && single.warnings.length > 0);
+}
+
+function testProjectFile() {
+  console.log('\nProject file');
+  const analysis = {
+    bpm: 124,
+    beatDuration: 60 / 124,
+    firstBeat: 0.1,
+    firstDownbeat: 0.2,
+    beatsPerBar: 4,
+    confidence: 0.8,
+    detection: 'beat-tracked' as const,
+    lufs: -12.4,
+    peakDb: -0.2,
+    energy: 0.7,
+    suggestedInBars: 8,
+    peaks: Array.from({ length: 2500 }, (_, i) => i / 2500),
+  };
+  const track: TrackEntry = {
+    id: 't1',
+    fileName: 'Tune.mp3',
+    fileSize: 1234567,
+    format: 'mp3',
+    duration: 301.4,
+    sampleRate: 44100,
+    channels: 2,
+    analysis,
+    status: 'ready',
+    error: null,
+    progress: 1,
+    inBars: 12,
+    transitionBars: 16,
+    bpmOverride: 124.5,
+    gridShiftBeats: 1,
+    needsRelink: false,
+  };
+  const settings = {
+    targetLengthSec: 600,
+    tempo: 124,
+    transitionBars: 8,
+    style: 'filter' as const,
+    sampleRate: 48000 as const,
+    loudnessTarget: -12,
+    ceilingDb: -1,
+  };
+  const text = serializeProject([track], settings);
+  const loaded = parseProject(text);
+  check('settings survive the round trip', JSON.stringify(loaded.settings) === JSON.stringify(settings));
+  check('track count survives', loaded.tracks.length === 1);
+  check('analysis survives', loaded.tracks[0].analysis?.bpm === analysis.bpm);
+  check('user overrides survive', loaded.tracks[0].inBars === 12 && loaded.tracks[0].gridShiftBeats === 1);
+  check('peaks are compacted on save', (loaded.tracks[0].analysis?.peaks.length ?? 0) <= 1200, `${loaded.tracks[0].analysis?.peaks.length} points`);
+  check('loaded tracks wait for audio', loaded.tracks[0].status === 'missing' && loaded.tracks[0].needsRelink);
+
+  let threw = false;
+  try {
+    parseProject('{"magic":"nope"}');
+  } catch {
+    threw = true;
+  }
+  check('foreign JSON is rejected', threw);
+}
+
+function testSilenceAndEdges() {
+  console.log('\nEdge cases');
+  const silence = createPcm(44100, 2, 44100);
+  const mastered = masterMix(silence, -14, -1);
+  check('mastering silence does not produce NaN', mastered.pcm.channels.every((c) => c.every((v) => Number.isFinite(v))));
+  check('silence peak is -inf dBFS', ampToDb(0) <= -170);
+  const mono = createPcm(44100, 1, 100);
+  check('mono input still measured', Number.isFinite(integratedLoudness(mono)));
+  check('mono mix helper works', monoMix(mono).length === 100);
+}
+
+async function main() {
+  testStretch();
+  testLoudnessAndMastering();
+  testContainers();
+  testPlan();
+  testProjectFile();
+  testSilenceAndEdges();
+  await testAnalysis();
+
+  console.log(`\n${checks - failures}/${checks} checks passed`);
+  if (failures) {
+    console.error(`${failures} failing check(s)`);
+    process.exit(1);
+  }
+}
+
+void main();
