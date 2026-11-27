@@ -135,14 +135,18 @@ export function buildPlan(tracks: PlanTrack[], settings: PlanSettings): MixPlan 
   const beatDur = 60 / tempo;
   const warnings: string[] = [];
   const hasTempoMismatch = usable.some((t) => {
-    const ratio = (t.bpmOverride ?? t.analysis.bpm) / tempo;
+    const ratio = tempo / (t.bpmOverride ?? t.analysis.bpm);
     return ratio <= 0.84 || ratio >= 1.19;
   });
 
   const layouts: Layout[] = usable.map((track) => {
     const a = track.analysis;
     const actualBpm = Math.max(40, Math.min(240, track.bpmOverride ?? a.bpm));
-    const ratio = actualBpm / tempo;
+    // `rate` is a playback speed factor: a track at `actualBpm` played at speed
+    // `rate` *sounds* at actualBpm * rate. Landing on the mix tempo therefore
+    // needs tempo / actualBpm — a 126 BPM track is slowed down to 124, not sped
+    // up to 128.
+    const ratio = tempo / actualBpm;
     const matched = ratio > 0.84 && ratio < 1.19;
     const rate = matched ? ratio : 1;
     const firstDownbeat = Math.max(

@@ -61,7 +61,11 @@ Measured on the three-track test set: 124.000 / 126.000 / 122.000 BPM with 73 %,
 
 - **Grid** — 4/4, one bar is 4 beats, one phrase is 8 bars (32 beats).
 - **Tempo** — BPMs are folded into 86–176 Hz of "mixable" range, and the mix tempo is the
-  median (or your override). Each track gets a stretch factor `trackBpm / mixTempo`.
+  median (or your override). Each track gets a stretch factor of `mixTempo / trackBpm`, which
+  is a *playback speed*: a 126 BPM track is slowed to 0.984× so it sounds at 124, and a 122 BPM
+  track is sped up to 1.016×. Getting that ratio the wrong way round is the classic
+  beatmatching bug — it makes a 126 into a 128 and drags the blend half a beat off the grid
+  within one phrase.
 - **Tempo matching** — a ratio outside `0.84 … 1.19` (±16 %) is not stretched; that track is
   played at its own tempo with a short cut instead, and the UI says which one and why.
 - **In and out points** — mix-in points sit on downbeats at whole bars, play lengths are
@@ -191,7 +195,8 @@ scripts/
 in seven groups:
 
 - **Time stretching** — output length is exactly `1/rate`, pitch stays at 440 Hz, level stays
-  within 0.01 dB, and transients land where they should at both 1.06× and 0.94×.
+  within 0.01 dB, transients land where they should at both 1.06× and 0.94×, and every beat of
+  a planned set lands on the mix grid within 5 ms.
 - **Loudness and mastering** — BS.1770 measurement, reaching the target, the limiter holding
   its ceiling and never clipping, and silence not producing NaN.
 - **WAV / AIFF containers** — headers, decoding, lengths, sample rates and round-trip error at

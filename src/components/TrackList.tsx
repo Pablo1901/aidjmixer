@@ -281,7 +281,7 @@ export function TrackList({ tracks, plan, colorMap, onUpdate, onRemove, onMove, 
                       {item
                         ? Math.abs(item.rate - 1) < 0.001
                           ? 'locked'
-                          : `${((item.rate - 1) * 100).toFixed(1)}% stretch`
+                          : `${item.rate < 1 ? 'slower' : 'faster'} · ${(item.bpm * item.rate).toFixed(1)} BPM`
                         : '—'}
                     </strong>
                   </div>

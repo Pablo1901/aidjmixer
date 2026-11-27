@@ -390,8 +390,30 @@ function testPlan() {
   );
   check(
     'tempo-matched tracks get a stretch factor',
-    auto.items.every((item) => item.tempoMatched && Math.abs(item.rate - item.bpm / auto.tempo) < 1e-6),
+    auto.items.every((item) => item.tempoMatched && Math.abs(item.rate - auto.tempo / item.bpm) < 1e-6),
   );
+  check(
+    'stretched tracks sound at the mix tempo',
+    auto.items.every((item) => Math.abs(item.bpm * item.rate - auto.tempo) < 1e-3),
+    auto.items.map((item) => `${(item.bpm * item.rate).toFixed(2)}`).join(','),
+  );
+  // Beat k of a track lands at mixStart + k * (60 / bpm) / rate in mix time.
+  // On a properly beat-matched set each of those is a whole mix beat.
+  const gridError = (() => {
+    const beat = 60 / auto.tempo;
+    let worst = 0;
+    for (const item of auto.items) {
+      const beats = Math.floor(item.playSeconds / (60 / item.bpm));
+      for (let k = 0; k <= beats; k++) {
+        const at = item.mixStart + (k * (60 / item.bpm)) / item.rate;
+        const phase = (at / beat) % 1;
+        const off = Math.min(phase, 1 - phase) * beat;
+        if (off > worst) worst = off;
+      }
+    }
+    return worst;
+  })();
+  check('every beat lands on the mix grid', gridError < 0.005, `${(gridError * 1000).toFixed(1)} ms`);
   check(
     'level trims are applied',
     auto.items.every((item) => Math.abs(item.trimDb) < 8),
