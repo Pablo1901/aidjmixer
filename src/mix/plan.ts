@@ -94,6 +94,76 @@ export function normalizeBpm(bpm: number): number {
   return value;
 }
 
+/**
+ * Playback rate that puts `bpm` on `tempo`, choosing the octave that needs the
+ * least stretching: an 87 BPM track beat-matches a 174 BPM one at double time
+ * with no processing at all, and a 70 BPM track can follow a 140 BPM one. Tempo
+ * detectors report either octave depending on the material, so matching on the
+ * raw number leaves obviously compatible tracks unblended.
+ */
+export function matchTempo(bpm: number, tempo: number): { rate: number; matched: boolean } {
+  let rate = tempo / bpm;
+  let cost = Math.abs(Math.log2(rate));
+  for (const octave of [0.5, 2]) {
+    const candidate = tempo / (bpm * octave);
+    const candidateCost = Math.abs(Math.log2(candidate));
+    if (candidateCost < cost) {
+      cost = candidateCost;
+      rate = candidate;
+    }
+  }
+  return { rate, matched: rate > 0.84 && rate < 1.19 };
+}
+
+/**
+ * Picks the mix tempo that beat-matches the most tracks, rather than the plain
+ * median. A median splits the difference between, say, a 100 BPM track and a
+ * 155 BPM one and matches neither, while either tempo would have matched one of
+ * them; and with octave folding the candidate list contains the half/double
+ * tempos too, so a 174 BPM set wins for a folder of 87 BPM edits.
+ */
+function chooseTempo(tracks: PlanTrack[]): number {
+  const candidates: number[] = [];
+  for (const track of tracks) {
+    const bpm = normalizeBpm(track.bpmOverride ?? track.analysis.bpm);
+    for (const octave of [0.5, 1, 2]) {
+      const value = bpm * octave;
+      if (value >= 78 && value <= 186) candidates.push(Math.round(value * 10) / 10);
+    }
+  }
+  if (!candidates.length) return 120;
+
+  let best = candidates[0];
+  let bestCovered = -1;
+  let bestCost = Infinity;
+  let bestPrior = Infinity;
+  for (const candidate of candidates) {
+    let covered = 0;
+    let cost = 0;
+    for (const track of tracks) {
+      const { rate, matched } = matchTempo(track.bpmOverride ?? track.analysis.bpm, candidate);
+      if (matched) {
+        covered += 1;
+        cost += Math.abs(Math.log2(rate));
+      }
+    }
+    // Tie-break towards the middle of the DJ range (120-130 BPM) so a set of
+    // half/double-time edits does not all need the 2x treatment.
+    const prior = Math.abs(Math.log2(candidate / 126));
+    const better =
+      covered > bestCovered ||
+      (covered === bestCovered &&
+        (cost < bestCost - 1e-9 || (Math.abs(cost - bestCost) < 1e-9 && prior < bestPrior)));
+    if (better) {
+      best = candidate;
+      bestCovered = covered;
+      bestCost = cost;
+      bestPrior = prior;
+    }
+  }
+  return best;
+}
+
 interface Layout {
   track: PlanTrack;
   bpm: number;
@@ -129,36 +199,43 @@ export function buildPlan(tracks: PlanTrack[], settings: PlanSettings): MixPlan 
   const usable = tracks.filter((t) => t.analysis.bpm > 0 && t.analysis.duration > 0.2);
   if (!usable.length) return emptyPlan();
 
-  const bpms = usable.map((t) => normalizeBpm(t.bpmOverride ?? t.analysis.bpm));
-  const autoTempo = Math.round(median(bpms) * 10) / 10;
+  const autoTempo = chooseTempo(usable);
   const tempo = settings.tempo !== null ? clamp(settings.tempo, 60, 190) : autoTempo;
   const beatDur = 60 / tempo;
   const warnings: string[] = [];
-  const hasTempoMismatch = usable.some((t) => {
-    const ratio = tempo / (t.bpmOverride ?? t.analysis.bpm);
-    return ratio <= 0.84 || ratio >= 1.19;
-  });
+  const hasTempoMismatch = usable.some(
+    (t) => !matchTempo(t.bpmOverride ?? t.analysis.bpm, tempo).matched,
+  );
 
   const layouts: Layout[] = usable.map((track) => {
     const a = track.analysis;
-    const actualBpm = Math.max(40, Math.min(240, track.bpmOverride ?? a.bpm));
+    const declaredBpm = Math.max(40, Math.min(240, track.bpmOverride ?? a.bpm));
     // `rate` is a playback speed factor: a track at `actualBpm` played at speed
     // `rate` *sounds* at actualBpm * rate. Landing on the mix tempo therefore
     // needs tempo / actualBpm — a 126 BPM track is slowed down to 124, not sped
-    // up to 128.
-    const ratio = tempo / actualBpm;
-    const matched = ratio > 0.84 && ratio < 1.19;
+    // up to 128. The analysis keeps a full-precision beat duration; the display
+    // BPM is rounded, and a 0.003 BPM error is 20 ms of drift across a track.
+    const sourceBeat =
+      track.bpmOverride !== null
+        ? 60 / declaredBpm
+        : Number.isFinite(a.beatDuration) && a.beatDuration > 0
+          ? a.beatDuration
+          : 60 / declaredBpm;
+    const { rate: ratio, matched } = matchTempo(60 / sourceBeat, tempo);
     const rate = matched ? ratio : 1;
+    // The tempo this track will actually sound at in the mix (an 87 BPM track
+    // matched to 174 at double time reports 174), so `bpm * rate === tempo`.
+    const effectiveBpm = matched ? tempo / rate : 60 / sourceBeat;
     const firstDownbeat = Math.max(
       0,
-      a.firstDownbeat + (track.gridShiftBeats || 0) * (60 / actualBpm),
+      a.firstDownbeat + (track.gridShiftBeats || 0) * sourceBeat,
     );
     const inBars = clamp(
       track.inBars ?? a.suggestedInBars ?? 8,
       0,
-      Math.max(0, Math.floor((a.duration - 8) / (4 * (60 / actualBpm)))),
+      Math.max(0, Math.floor((a.duration - 8) / (4 * sourceBeat))),
     );
-    const sourceIn = firstDownbeat + inBars * BEATS_PER_BAR * (60 / actualBpm);
+    const sourceIn = firstDownbeat + inBars * BEATS_PER_BAR * sourceBeat;
     const playableOutput = Math.max(0, (a.duration - sourceIn) / rate - 0.12);
     const availBeats = Math.max(4, Math.floor(playableOutput / beatDur / 4) * 4);
     const autoPlayBeats = Math.max(
@@ -167,7 +244,7 @@ export function buildPlan(tracks: PlanTrack[], settings: PlanSettings): MixPlan 
     );
     return {
       track,
-      bpm: actualBpm,
+      bpm: effectiveBpm,
       rate,
       matched,
       sourceIn,
@@ -278,8 +355,30 @@ export function buildPlan(tracks: PlanTrack[], settings: PlanSettings): MixPlan 
     play = autoPlayBeats.map((beats, i) => clamp(beats, layouts[i].minPlayBeats, layouts[i].availBeats));
   }
 
+  // A blend has to start on a phrase boundary of the outgoing track — eight
+  // bars from its own downbeat — or the two tracks line up rhythmically but not
+  // musically. Nudging the play length by the residue makes
+  // (play - transition) a whole phrase, and the incoming track's downbeat then
+  // lands exactly on it.
+  for (let i = 0; i < n - 1; i++) {
+    const trans = transitionBeats[i];
+    const residue = (((trans - play[i]) % PHRASE_BEATS) + PHRASE_BEATS) % PHRASE_BEATS;
+    if (!trans || residue === 0) continue;
+    if (play[i] + residue <= layouts[i].availBeats) {
+      play[i] += residue;
+    } else if (play[i] + residue - PHRASE_BEATS >= layouts[i].minPlayBeats) {
+      play[i] += residue - PHRASE_BEATS;
+    } else {
+      // Not enough music to shift the whole phrase: shorten the blend instead.
+      const shortened = trans - (PHRASE_BEATS - residue);
+      if (shortened >= 4) transitionBeats[i] = shortened;
+    }
+    transitionBars[i] = Math.round((transitionBeats[i] / BEATS_PER_BAR) * 10) / 10;
+  }
+
   const totalPlayBeats = play.reduce((a, b) => a + b, 0);
-  const totalBeats = totalPlayBeats - sumTransitions;
+  const finalTransitions = transitionBeats.reduce((a, b) => a + b, 0);
+  const totalBeats = totalPlayBeats - finalTransitions;
   const duration = Math.max(0, totalBeats * beatDur);
 
   const items: PlanItem[] = [];

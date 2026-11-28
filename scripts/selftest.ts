@@ -11,7 +11,7 @@ import { integratedLoudness, masterMix } from '../src/audio/loudness';
 import { FFT } from '../src/audio/fft';
 import { ampToDb, createPcm, monoMix, peakDbOf, type Pcm } from '../src/audio/pcm';
 import { stretchPcm } from '../src/audio/stretch';
-import { buildPlan, type PlanTrack } from '../src/mix/plan';
+import { buildPlan, matchTempo, type PlanTrack } from '../src/mix/plan';
 import { parseProject, serializeProject } from '../src/lib/project';
 import type { TrackEntry } from '../src/lib/types';
 
@@ -105,6 +105,76 @@ function clickTrack(seconds: number): Pcm {
     }
   }
   return pcm;
+}
+
+/** A single short attack (half-cosine, 64 samples) at `at` seconds. */
+function impulseAt(at: number, seconds = 3): Pcm {
+  const pcm = createPcm(SR, 2, Math.round(seconds * SR));
+  const start = Math.round(at * SR);
+  for (let i = 0; i < 64 && start + i < pcm.length; i++) {
+    const value = 0.95 * Math.cos((Math.PI * i) / 64);
+    pcm.channels[0][start + i] += value;
+    pcm.channels[1][start + i] += value;
+  }
+  return pcm;
+}
+
+/** Energy centroid (seconds) inside a window: the perceived time of a click
+ *  that the overlap-add has split into two copies a few ms apart. */
+function energyCentre(pcm: Pcm, near: number, radius = 0.03): number {
+  const from = Math.max(0, Math.round((near - radius) * SR));
+  const to = Math.min(pcm.length, Math.round((near + radius) * SR));
+  let weight = 0;
+  let weighted = 0;
+  for (let i = from; i < to; i++) {
+    const value = pcm.channels[0][i] * pcm.channels[0][i];
+    weight += value;
+    weighted += value * i;
+  }
+  return weight > 0 ? weighted / weight / SR : near;
+}
+
+/** Time of the sharpest attack inside a ±80 ms window around `near`. */
+function peakTimeNear(pcm: Pcm, near: number, radius = 0.08): number {
+  const from = Math.max(0, Math.round((near - radius) * SR));
+  const to = Math.min(pcm.length, Math.round((near + radius) * SR));
+  let best = from;
+  let bestValue = 0;
+  for (let i = from; i < to; i++) {
+    const value = Math.abs(pcm.channels[0][i]);
+    if (value > bestValue) {
+      bestValue = value;
+      best = i;
+    }
+  }
+  return best / SR;
+}
+
+/** Beat-long click train with a loud last click, for measuring the grid. */
+function clickTrainAt(bpm: number, beats: number): Pcm {
+  const beat = 60 / bpm;
+  const pcm = createPcm(SR, 2, Math.round((beats * beat + 0.2) * SR));
+  for (let b = 0; b < beats; b++) {
+    const start = Math.round(b * beat * SR);
+    const level = b === beats - 1 ? 0.95 : 0.25;
+    for (let i = 0; i < Math.round(0.01 * SR) && start + i < pcm.length; i++) {
+      const value = level * Math.sin((2 * Math.PI * 2000 * i) / SR) * Math.exp(-i / (SR * 0.003));
+      pcm.channels[0][start + i] += value;
+      pcm.channels[1][start + i] += value;
+    }
+  }
+  return pcm;
+}
+
+/** Same audio, delayed by `seconds` (zero padded). */
+function delayed(pcm: Pcm, seconds: number): Pcm {
+  const shift = Math.round(seconds * pcm.sampleRate);
+  const channels = pcm.channels.map((channel) => {
+    const out = new Float32Array(pcm.length);
+    out.set(channel.subarray(0, pcm.length - shift), shift);
+    return out;
+  });
+  return { sampleRate: pcm.sampleRate, length: pcm.length, channels };
 }
 
 /** Spread of 20 ms RMS windows in dB: tremolo from mis-aligned overlap shows up here. */
@@ -253,6 +323,17 @@ async function testAnalysis() {
     analysis.suggestedInBars % 4 === 0 && analysis.suggestedInBars <= 64,
     `${analysis.suggestedInBars} bars`,
   );
+  // The grid must follow the audio, not sit at a fixed offset: shifting the
+  // whole track later has to move firstDownbeat by the same amount (modulo a
+  // bar, because either of the two could be the "first" downbeat).
+  const shiftedAnalysis = await analyzePcm(delayed(synthTrack(124, 24), 0.17));
+  const shiftError = shiftedAnalysis.firstDownbeat - analysis.firstDownbeat - 0.17;
+  const shiftBeats = Math.abs(shiftError - Math.round(shiftError / (beat * 4)) * beat * 4);
+  check(
+    'the beat grid follows a shifted track',
+    shiftBeats < 0.012,
+    `${(shiftBeats * 1000).toFixed(1)} ms off after a 170 ms shift`,
+  );
   checkClose('loudness measurement is sane', analysis.lufs, integratedLoudness(pcm), 0.01);
 
   // A silent file must not crash the analyser.
@@ -300,6 +381,40 @@ function testStretch() {
     0.012,
   );
   checkClose('stretched output is exactly 1/rate long', slowedDown.length, Math.floor(clicks.length / 0.9), 2);
+
+  // A transient has to land at t/rate for every rate, not just on average: the
+  // stretcher used to run 5-12 ms late depending on the rate (the overlap-add
+  // pins the first frame at 1:1 speed), and two tracks stretched by different
+  // amounts then flammed against each other by that difference.
+  const timingErrors: number[] = [];
+  // Every rate the planner will actually ask for (±16 %).
+  for (const rate of [0.84, 0.9, 0.95, 1.032, 1.12, 1.19]) {
+    const placed = energyCentre(stretchPcm(impulseAt(1), rate), 1 / rate);
+    timingErrors.push((placed - 1 / rate) * 1000);
+    check(
+      `transient lands at 1/rate at ${rate}x`,
+      Math.abs(placed - 1 / rate) < 0.004,
+      `${((placed - 1 / rate) * 1000).toFixed(1)} ms off`,
+    );
+  }
+  // Two tracks at different rates must not flam against each other: the spread
+  // between the fastest and slowest match is what a DJ hears.
+  const spread = Math.max(...timingErrors) - Math.min(...timingErrors);
+  // A few ms of residual is the two copies of each transient sitting either side
+  // of the ideal position; it is well below the ~15 ms where a flam becomes
+  // obvious, and much better than the 12 ms of rate-dependent delay there was.
+  check('stretch latency does not depend on the rate', spread < 6, `${spread.toFixed(1)} ms spread`);
+
+  // The same thing over a whole bar sequence: a 124 BPM click train stretched to
+  // 128 BPM must keep every click on the new grid, not drift against it.
+  const train = clickTrainAt(124, 17);
+  const trainOut = stretchPcm(train, 128 / 124);
+  const lastClick = peakTimeNear(trainOut, (16 * 60) / 124 / (128 / 124), 0.02);
+  check(
+    'a stretched click train keeps its grid',
+    Math.abs(lastClick - (16 * 60) / 124 / (128 / 124)) < 0.004,
+    `${(Math.abs(lastClick - (16 * 60) / 124 / (128 / 124)) * 1000).toFixed(1)} ms off after 16 beats`,
+  );
 
   // Sub bass is the hardest content to stretch: if the alignment hop is shorter
   // than one cycle of the note, the overlap-add beats against itself.
@@ -506,6 +621,54 @@ function testPlan() {
     'level trims are applied',
     auto.items.every((item) => Math.abs(item.trimDb) < 8),
   );
+  // Blends must start on an 8-bar phrase of the outgoing track, so the incoming
+  // downbeat lands on a phrase boundary instead of bar 3 of one.
+  const onPhrase = (plan: typeof auto) =>
+    plan.items
+      .slice(0, -1)
+      .every((item) => (item.playBars - item.transitionBarsOut) % 8 === 0);
+  check('blends start on an 8-bar phrase', onPhrase(auto));
+
+  // Tempo detectors report either octave, so an 87 BPM track has to be able to
+  // follow a 174 BPM one at double time without any stretching at all.
+  const halfTime = matchTempo(87, 174);
+  check(
+    'half/double-time tempos beat-match each other',
+    halfTime.matched && Math.abs(halfTime.rate - 1) < 1e-9,
+    `rate ${halfTime.rate.toFixed(4)}`,
+  );
+  check(
+    'a 70 BPM track can follow a 140 BPM set',
+    matchTempo(70, 140).matched && Math.abs(matchTempo(70, 140).rate - 1) < 1e-9,
+  );
+  check('a real mismatch is still a mismatch', !matchTempo(96, 128).matched);
+
+  const halfTimePlan = buildPlan([makeTrack('halftime', 87), makeTrack('fast', 174)], {
+    tempo: null,
+    targetLengthSec: null,
+    transitionBars: 8,
+    style: 'auto',
+  });
+  check(
+    'a half/double-time set gets a real blend, not a cut',
+    halfTimePlan.items.every((item) => item.tempoMatched) && halfTimePlan.items[0].outStyle !== 'cut',
+    `${halfTimePlan.tempo} BPM, style ${halfTimePlan.items[0].outStyle}`,
+  );
+  check('no false tempo-mismatch warning', !halfTimePlan.hasTempoMismatch);
+
+  // A wide library must not land on a tempo that matches nothing: the median of
+  // 100 and 155 is 127.5, which is 28 % away from both.
+  const wide = buildPlan([makeTrack('slow', 100), makeTrack('mid', 128), makeTrack('fast', 155)], {
+    tempo: null,
+    targetLengthSec: null,
+    transitionBars: 8,
+    style: 'auto',
+  });
+  check(
+    'auto tempo beat-matches at least one track',
+    wide.items.some((item) => item.tempoMatched),
+    `${wide.tempo} BPM: ${wide.items.map((item) => `${item.trackId} ${item.tempoMatched}`).join(', ')}`,
+  );
 
   const target = buildPlan(tracks, {
     tempo: null,
@@ -516,6 +679,7 @@ function testPlan() {
   const tolerance = (32 * 60) / target.tempo + 1;
   checkClose('manual length is honoured', target.duration, 240, tolerance);
   check('manual length keeps every track playable', target.items.every((item) => item.playSeconds > 8));
+  check('a user-set length still blends in phrase', onPhrase(target));
 
   const mismatched = buildPlan([makeTrack('slow', 96), makeTrack('fast', 174)], {
     tempo: 128,

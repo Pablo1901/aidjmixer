@@ -52,59 +52,77 @@ export function stretchPcm(pcm: Pcm, rate: number): Pcm {
   const norm = new Float32Array(outLength);
 
   const coarse = 4;
+  const idealOf = (frameIndex: number) => Math.round(frameIndex * hopIn);
   let previousPosition = 0;
   let previousTail: Float32Array | null = null;
+  // The first frame is copied at 1:1 speed, so every later frame lands a little
+  // late: hopOut * (1 - 1/rate) samples. Left in, a track stretched 1.12x sits
+  // ~2.5 ms behind one stretched 0.94x, and their kicks flam. Shifting the
+  // frame placements by exactly that amount removes it (~0.04 ms residual).
+  const latency = hopOut * (1 - 1 / rate);
 
   for (let frameIndex = 0; ; frameIndex++) {
-    const outStart = frameIndex * hopOut;
+    const outStart = Math.round(frameIndex * hopOut - latency);
     if (outStart >= outLength) break;
 
-    let position = Math.round(frameIndex * hopIn);
+    let position = idealOf(frameIndex);
     if (position >= inLength) break;
 
     if (frameIndex > 0 && previousTail) {
       const matchLength = Math.min(hopOut, inLength - previousPosition - hopOut);
       if (matchLength > 8) {
         const tail = previousTail;
-        let best = position;
-        let bestScore = -Infinity;
+        let tailEnergy = 0;
+        for (let i = 0; i < matchLength; i++) tailEnergy += tail[i] * tail[i];
+        const ideal = position;
         const clampTo = (candidate: number) =>
           Math.max(0, Math.min(inLength - matchLength - 1, candidate));
 
-        // Coarse search on a strided copy, then a fine search at full rate.
-        for (let d = -seek; d <= seek; d += coarse) {
-          const candidate = clampTo(position + d);
-          let corr = 0;
-          for (let i = 0; i < matchLength; i += coarse) {
-            corr += mono[candidate + i] * tail[i];
+        // Normalised correlation, minus a small pull towards the ideal position.
+        // Without the pull, quiet passages have nothing to correlate and the
+        // search settles on the edge of its window, delaying the whole frame by
+        // up to `seek` samples (8 ms) — enough to hear as a flam. The pull has
+        // to stay small: it only has to break ties between near-zero
+        // correlations, and a larger weight overrides the real similarity on
+        // broadband material, which costs high end.
+        // Without the normalisation, a loud neighbouring transient wins over the
+        // one that actually continues the last frame.
+        const scoreAt = (candidate: number, stride: number) => {
+          let dot = 0;
+          let energy = 0;
+          for (let i = 0; i < matchLength; i += stride) {
+            const v = mono[candidate + i];
+            dot += v * tail[i];
+            energy += v * v;
           }
-          if (corr > bestScore) {
-            bestScore = corr;
-            best = candidate;
-          }
-        }
-
-        // The coarse score sums every `coarse`-th sample, so it is a different
-        // scale from the full-resolution score. Rescoring the coarse winner at
-        // full resolution is what makes the fine pass below able to improve on
-        // it; comparing the two scales directly silently disabled refinement
-        // and left blends a few milliseconds off.
-        const fullScore = (candidate: number) => {
-          let corr = 0;
-          for (let i = 0; i < matchLength; i++) corr += mono[candidate + i] * tail[i];
-          return corr;
+          const norm2 = Math.sqrt(energy * tailEnergy) || 1e-9;
+          const offset = (candidate - ideal) / seek;
+          return dot / norm2 - 0.02 * offset * offset;
         };
-        let bestFull = best;
-        let bestFullScore = fullScore(best);
-        for (let d = -coarse; d <= coarse; d++) {
-          const candidate = clampTo(best + d);
-          const score = fullScore(candidate);
-          if (score > bestFullScore) {
-            bestFullScore = score;
-            bestFull = candidate;
+
+        // Coarse strided scan keeps the K best candidates; the winner is then
+        // rescored at full resolution, so the two passes never compare scores
+        // on different scales.
+        const keep: { candidate: number; score: number }[] = [];
+        for (let d = -seek; d <= seek; d += coarse) {
+          const candidate = clampTo(ideal + d);
+          const score = scoreAt(candidate, coarse);
+          if (keep.length < 5 || score > keep[keep.length - 1].score) {
+            keep.push({ candidate, score });
+            keep.sort((a, b) => b.score - a.score);
+            if (keep.length > 5) keep.pop();
           }
         }
-        position = bestFull;
+        let bestCandidate = ideal;
+        let bestScore = -Infinity;
+        for (const entry of keep) {
+          const score = scoreAt(entry.candidate, 1);
+          if (score > bestScore) {
+            bestScore = score;
+            bestCandidate = entry.candidate;
+          }
+        }
+        position = bestCandidate;
       }
     }
 
@@ -113,6 +131,7 @@ export function stretchPcm(pcm: Pcm, rate: number): Pcm {
       const dst = outStart + i;
       if (dst >= outLength) break;
       if (src >= inLength) break;
+      if (dst < 0) continue;
       const w = window[i];
       if (w <= 0) continue;
       for (let c = 0; c < channelCount; c++) out.channels[c][dst] += pcm.channels[c][src] * w;

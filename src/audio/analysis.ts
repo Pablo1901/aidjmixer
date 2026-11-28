@@ -49,8 +49,11 @@ function analysisSignal(pcm: Pcm): { data: Float32Array; sampleRate: number } {
 interface OnsetEnvelope {
   full: Float32Array;
   low: Float32Array;
+  /** Low-band energy per frame (not flux): which beats carry the fullest kick. */
+  lowEnergy: Float32Array;
   fps: number;
   frameSize: number;
+  hop: number;
 }
 
 async function onsetEnvelope(
@@ -71,6 +74,7 @@ async function onsetEnvelope(
 
   const full = new Float32Array(frames);
   const low = new Float32Array(frames);
+  const lowEnergy = new Float32Array(frames);
   const prev = new Float32Array(bins);
   const re = new Float32Array(frameSize);
   const im = new Float32Array(frameSize);
@@ -99,6 +103,7 @@ async function onsetEnvelope(
     }
     full[f] = flux;
     low[f] = lowFlux;
+    for (let b = 1; b <= lowBins; b++) lowEnergy[f] += re[b] * re[b] + im[b] * im[b];
     if (f % 400 === 0) {
       onProgress?.((f / frames) * 0.7);
       await yieldToUi();
@@ -138,8 +143,11 @@ async function onsetEnvelope(
   }
   if (maxFull > 0) for (let i = 0; i < frames; i++) fullNorm[i] /= maxFull;
   if (maxLow > 0) for (let i = 0; i < frames; i++) lowNorm[i] /= maxLow;
+  let maxEnergy = 0;
+  for (let i = 0; i < frames; i++) maxEnergy = Math.max(maxEnergy, lowEnergy[i]);
+  if (maxEnergy > 0) for (let i = 0; i < frames; i++) lowEnergy[i] /= maxEnergy;
 
-  return { full: fullNorm, low: lowNorm, fps: sampleRate / hop, frameSize };
+  return { full: fullNorm, low: lowNorm, lowEnergy, fps: sampleRate / hop, frameSize, hop };
 }
 
 interface TempoEstimate {
@@ -290,22 +298,102 @@ function trackBeats(env: Float32Array, fps: number, tempo: TempoEstimate): BeatG
   return { beats, bpm, phase: 0, intercept };
 }
 
-function findDownbeat(beats: number[], low: Float32Array, full: Float32Array): number {
-  if (beats.length < 8) return 0;
+/**
+ * Mean onset strength at the beats of a grid, sampled with linear
+ * interpolation so the grid can sit between analysis frames. This is the only
+ * thing that decides *where* the beats are: the DP tracker above finds the
+ * tempo, but it happily locks on to offbeat hats or snares because their
+ * spectral flux is as strong as a kick's. A comb over the kick-weighted
+ * envelope puts the grid back on the drums.
+ */
+function gridScore(env: Float32Array, period: number, offset: number): number {
+  let sum = 0;
+  let count = 0;
+  for (let at = offset; at < env.length - 1; at += period) {
+    const i = at | 0;
+    const frac = at - i;
+    sum += env[i] * (1 - frac) + env[i + 1] * frac;
+    count++;
+  }
+  return count >= 4 ? sum / count : 0;
+}
+
+interface RefinedGrid {
+  bpm: number;
+  /** Beats per analysis frame. */
+  periodFrames: number;
+  /** Time of the first beat at or after 0, in frames. */
+  phaseFrames: number;
+  /** Score relative to the envelope mean: how clearly the grid hits onsets. */
+  contrast: number;
+}
+
+/**
+ * Refines the tempo/phase pair from the tracker by scanning a comb against the
+ * onset envelope. The DP estimate is usually within 0.05 BPM, but its phase is
+ * only as good as the beats it happened to chain together, and a phase error of
+ * 10 ms is a flam between two tracks; the comb finds the offset that actually
+ * hits the drums, at sub-frame precision.
+ */
+function refineGrid(env: Float32Array, fps: number, bpmGuess: number): RefinedGrid {
+  const periodGuess = (60 / bpmGuess) * fps;
+  let mean = 0;
+  for (let i = 0; i < env.length; i++) mean += env[i];
+  mean = Math.max(mean / Math.max(1, env.length), 1e-9);
+
+  let bestPeriod = periodGuess;
+  let bestOffset = 0;
+  let bestScore = -Infinity;
+  // The DP tempo can be off by a few tenths of a BPM on a long track; search
+  // ±0.5 % and let the comb pick the period whose beats stay on the drums from
+  // the first bar to the last.
+  for (let step = -6; step <= 6; step++) {
+    const period = periodGuess * (1 + step * 0.0008);
+    for (let offset = 0; offset < period; offset += 0.5) {
+      const score = gridScore(env, period, offset);
+      if (score > bestScore) {
+        bestScore = score;
+        bestPeriod = period;
+        bestOffset = offset;
+      }
+    }
+  }
+
+  // Sub-frame refinement of the phase: 0.02 frames is ~0.2 ms at 11 kHz.
+  let refined = bestOffset;
+  let refinedScore = -Infinity;
+  for (let d = -0.75; d <= 0.7501; d += 0.02) {
+    const score = gridScore(env, bestPeriod, bestOffset + d);
+    if (score > refinedScore) {
+      refinedScore = score;
+      refined = bestOffset + d;
+    }
+  }
+  const wrap = (v: number, m: number) => ((v % m) + m) % m;
+  return {
+    bpm: (60 * fps) / bestPeriod,
+    periodFrames: bestPeriod,
+    phaseFrames: wrap(refined, bestPeriod),
+    contrast: refinedScore / mean,
+  };
+}
+
+/**
+ * Picks which of the four beats in a bar is the downbeat. It scores the low-band
+ * *energy* at each candidate, not onset flux: every beat has an attack, but the
+ * downbeat is the one with the fullest kick, and flux cannot tell those apart.
+ * Getting this wrong is subtle and bad — every beat still lines up, but the two
+ * tracks' phrases are a beat apart.
+ */
+function findDownbeat(
+  lowEnergy: Float32Array,
+  periodFrames: number,
+  phaseFrames: number,
+): number {
   let bestPhase = 0;
   let bestScore = -Infinity;
   for (let phase = 0; phase < 4; phase++) {
-    let sum = 0;
-    let count = 0;
-    for (let i = phase; i < beats.length; i += 4) {
-      const t = beats[i];
-      if (t >= low.length) continue;
-      // Kicks (low band) and overall attack both point at a bar start.
-      sum += 0.7 * low[t] + 0.3 * full[t];
-      count++;
-    }
-    if (!count) continue;
-    const score = sum / Math.sqrt(count);
+    const score = gridScore(lowEnergy, periodFrames * 4, phaseFrames + phase * periodFrames);
     if (score > bestScore) {
       bestScore = score;
       bestPhase = phase;
@@ -351,9 +439,25 @@ export async function analyzePcm(pcm: Pcm, onProgress?: (fraction: number) => vo
 
   const tempo = estimateTempo(env.full, env.fps);
   const grid = trackBeats(env.full, env.fps, tempo);
-  const phase = findDownbeat(grid.beats, env.low, env.full);
-  const beatDuration = 60 / grid.bpm;
-  const firstBeat = Math.max(0, grid.intercept / env.fps);
+  // Kicks define the beat in dance music, but a track with no low end still has
+  // attacks, so blend the low band with the broadband flux instead of trusting
+  // either one alone.
+  const beatEnv = new Float32Array(env.full.length);
+  for (let i = 0; i < beatEnv.length; i++) beatEnv[i] = 0.7 * env.low[i] + 0.3 * env.full[i];
+  const refined = refineGrid(beatEnv, env.fps, grid.bpm);
+  const phase = findDownbeat(env.lowEnergy, refined.periodFrames, refined.phaseFrames);
+  const beatDuration = 60 / refined.bpm;
+  // Flux frame f describes the analysis window that *starts* at f*hop, while a
+  // transient is best localised at that window's centre. Without this half
+  // window every grid sits ~23 ms ahead of the drums (measured); two tracks still
+  // line up with each other, but the downbeat the app reports — and the point a
+  // user taps out — would not match what they hear.
+  const centreFrames = env.frameSize / 2 / env.hop;
+  const wrapped = (value: number, modulo: number) => ((value % modulo) + modulo) % modulo;
+  const firstBeat = wrapped(
+    (refined.phaseFrames + centreFrames) / env.fps,
+    beatDuration,
+  );
   let firstDownbeat = Math.max(0, firstBeat + phase * beatDuration);
 
   let onsetDensity = 0;
@@ -374,7 +478,9 @@ export async function analyzePcm(pcm: Pcm, onProgress?: (fraction: number) => vo
 
   onProgress?.(1);
   return {
-    bpm: Math.round(grid.bpm * 100) / 100,
+    bpm: Math.round(refined.bpm * 100) / 100,
+    // Full precision: the planner positions every in/out point from this, and
+    // the rounded display value would drift a few ms across a long track.
     beatDuration,
     firstBeat,
     firstDownbeat,
