@@ -107,6 +107,55 @@ function clickTrack(seconds: number): Pcm {
   return pcm;
 }
 
+/** Spread of 20 ms RMS windows in dB: tremolo from mis-aligned overlap shows up here. */
+function modulationDb(pcm: Pcm): number {
+  const window = Math.round(pcm.sampleRate * 0.02);
+  const values: number[] = [];
+  for (let start = 0; start + window <= pcm.length; start += window) {
+    let sum = 0;
+    for (let i = 0; i < window; i++) {
+      const v = pcm.channels[0][start + i];
+      sum += v * v;
+    }
+    values.push(20 * Math.log10(Math.sqrt(sum / window) + 1e-9));
+  }
+  const mean = values.reduce((a, b) => a + b, 0) / Math.max(1, values.length);
+  const variance =
+    values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / Math.max(1, values.length);
+  return Math.sqrt(variance);
+}
+
+/** Energy in a band relative to the whole spectrum, in dB. Averaged over the
+ *  whole file: a single window lands on a random part of a percussive loop. */
+function bandBalanceDb(pcm: Pcm, from: number, to: number): number {
+  const size = 4096;
+  const fft = new FFT(size);
+  const re = new Float32Array(size);
+  const im = new Float32Array(size);
+  const binHz = pcm.sampleRate / size;
+  let band = 0;
+  let total = 0;
+  let frames = 0;
+  for (const channel of pcm.channels) {
+    for (let start = 0; start + size <= pcm.length; start += size) {
+      for (let i = 0; i < size; i++) {
+        re[i] = channel[start + i] * (0.5 - 0.5 * Math.cos((2 * Math.PI * i) / size));
+        im[i] = 0;
+      }
+      fft.forward(re, im);
+      for (let bin = 1; bin < size / 2; bin++) {
+        const power = re[bin] * re[bin] + im[bin] * im[bin];
+        total += power;
+        const hz = bin * binHz;
+        if (hz >= from && hz <= to) band += power;
+      }
+      frames++;
+    }
+  }
+  if (!frames) return 0;
+  return 10 * Math.log10(band / Math.max(total, 1e-20));
+}
+
 function rms(pcm: Pcm): number {
   let sum = 0;
   let count = 0;
@@ -251,6 +300,45 @@ function testStretch() {
     0.012,
   );
   checkClose('stretched output is exactly 1/rate long', slowedDown.length, Math.floor(clicks.length / 0.9), 2);
+
+  // Sub bass is the hardest content to stretch: if the alignment hop is shorter
+  // than one cycle of the note, the overlap-add beats against itself.
+  const bass = sine(48, 4, 0.5);
+  const bassSourceMod = modulationDb(bass);
+  const bassUp = stretchPcm(bass, 1.15);
+  const bassDown = stretchPcm(bass, 0.9);
+  checkClose(
+    'sub bass keeps its level when speeding up',
+    20 * Math.log10(rms(bassUp) / rms(bass)),
+    0,
+    0.5,
+  );
+  check(
+    'sub bass does not wobble when speeding up',
+    modulationDb(bassUp) - bassSourceMod < 0.25,
+    `${(modulationDb(bassUp) - bassSourceMod).toFixed(2)} dB extra spread`,
+  );
+  check(
+    'sub bass does not wobble when slowing down',
+    modulationDb(bassDown) - bassSourceMod < 0.25,
+    `${(modulationDb(bassDown) - bassSourceMod).toFixed(2)} dB extra spread`,
+  );
+
+  // Whole-loop check: level and high end have to survive a real tempo match.
+  const loop = synthTrack(124, 8);
+  const stretchedLoop = stretchPcm(loop, 1.12);
+  checkClose(
+    'loop level preserved through stretching',
+    20 * Math.log10(rms(stretchedLoop) / rms(loop)),
+    0,
+    0.6,
+  );
+  const airDelta = bandBalanceDb(stretchedLoop, 3000, 16000) - bandBalanceDb(loop, 3000, 16000);
+  check(
+    'high end survives stretching',
+    Math.abs(airDelta) < 2,
+    `${airDelta.toFixed(2)} dB vs source`,
+  );
 }
 
 function testLoudnessAndMastering() {

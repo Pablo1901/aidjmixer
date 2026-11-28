@@ -89,9 +89,23 @@ overlap, and each frame is nudged by up to ±8 ms to the position that best cont
 previous frame's tail. Pitch is preserved, so 126 → 124 BPM sounds like a slower record, not a
 lower one.
 
-The 50 % overlap matters: at 75 % overlap four window layers stack up, the non-adjacent copies
-add out of phase on real (broadband) material, and the level collapsed by ~9 dB in testing.
-Two coherent layers keep stretching within ~0.5 dB of the source.
+The frame and hop sizes were chosen by measurement, not taste:
+
+- **50 % overlap.** At 75 % a third, non-adjacent copy of the signal stacks up. Its phase is
+  unrelated to the first two, which costs ~2 dB of air and makes the level wobble.
+- **23 ms hop.** The hop is also the alignment target, and it has to span at least one cycle of
+  the lowest note in the track. With 512-sample hops a sustained 48 Hz tone lost 23–54 dB of its
+  energy into sidebands — audible tremolo. At 23 ms hops it holds within 0.2 dB with no wobble.
+- **Coarse-then-fine search.** The coarse pass runs on a strided copy of the mono signal and its
+  winner is rescored at full resolution before the fine pass. Comparing the two scales directly
+  (an earlier bug) silently disabled the refinement, leaving blends a few milliseconds off.
+- **Unity-gain overlap-add.** Dividing by the summed window keeps level flat whatever offsets
+  the search picked.
+
+Measured on a full-band loop, a 1.12× stretch stays within 0.3 dB of the source level, keeps the
+sub bass steady and loses about 0.7 dB of 3–16 kHz. The residue is transient doubling: adjacent
+frames overlap by one hop and carry source moments `(rate − 1) × hop` apart, so a drum hit can
+land twice — roughly 1 ms apart at 1.06× and ~4 ms only at the 1.19× limit.
 
 ### 5. Rendering
 
@@ -157,8 +171,9 @@ reopening a project is instant — only the mix has to be rendered again.
 - **No "AI model".** The automation is deterministic DSP heuristics — tempo, energy, loudness,
   phrase position — not a generative model. The same tracks and settings always give the same
   set, and every automatic decision is exposed as a control you can override.
-- **Stretching is good, not free.** WSOLA keeps pitch and level but softens transients
-  slightly; tracks played at their own tempo are untouched.
+- **Stretching is good, not free.** WSOLA keeps pitch, level and sub bass, and loses under a
+  dB up top, but at the widest tempo match (1.19×) a drum hit can double a few milliseconds
+  apart. Normal ±5 % matches stay under ~1 ms. Tracks played at their own tempo are untouched.
 - **Loudness cannot beat crest factor.** See Mastering above: the app reports what it achieved.
 - **Analysis takes a few seconds per track** and runs on the main thread in slices, so the UI
   stays responsive.
@@ -185,18 +200,19 @@ src/
   hooks/usePlayer.ts       preview transport with a looking-ahead position
   lib/                     types, in-memory audio registry, project file
 scripts/
-  selftest.ts              73 checks: FFT, stretch, containers, plan, mastering, project
+  selftest.ts              80 checks: FFT, stretch, containers, plan, mastering, project
   makeTestTracks.ts        generates the synthetic test WAVs used above
 ```
 
 ## Tests
 
-`npm run selftest` bundles `scripts/selftest.ts` with esbuild and runs it in Node — 73 checks
+`npm run selftest` bundles `scripts/selftest.ts` with esbuild and runs it in Node — 80 checks
 in seven groups:
 
 - **Time stretching** — output length is exactly `1/rate`, pitch stays at 440 Hz, level stays
-  within 0.01 dB, transients land where they should at both 1.06× and 0.94×, and every beat of
-  a planned set lands on the mix grid within 5 ms.
+  within 0.01 dB, transients land where they should at both 1.06× and 0.94×, a sustained 48 Hz
+  tone keeps its level and does not wobble at 1.15× or 0.9×, a synthetic loop holds its level
+  and its 3–16 kHz balance, and every beat of a planned set lands on the mix grid.
 - **Loudness and mastering** — BS.1770 measurement, reaching the target, the limiter holding
   its ceiling and never clipping, and silence not producing NaN.
 - **WAV / AIFF containers** — headers, decoding, lengths, sample rates and round-trip error at
